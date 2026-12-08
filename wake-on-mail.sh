@@ -14,6 +14,12 @@
 #   First run ever: save the current ID as the baseline and exit quietly,
 #   so only mail arriving after setup counts as new.
 #
+# The notice is deliberately minimal — the event name, the new and
+# previous message IDs, and a UTC timestamp:
+#   {"event":"new_mail","newest_id":"...","previous_id":"...","detected_at":"..."}
+# It carries no message content and no sender or subject: the agent
+# wakes and goes to read the mail itself.
+#
 # Usage:
 #   WEBHOOK_URL=https://example.com/wake \
 #   wake-on-mail.sh <command that prints the newest message's unique ID>
@@ -23,9 +29,17 @@
 # stable and unique per message). Example:
 #   wake-on-mail.sh my-mail-cli messages list --limit 1 --field id
 #
+# Requires: bash, curl, and jq (jq builds the JSON notice, so message
+# IDs are escaped correctly). The watcher stores no mail credentials —
+# your mail command handles its own sign-in; the watcher never sees it.
+#
 # Run it every minute from cron, a systemd timer, launchd, or any other
 # scheduler:
 #   * * * * *  WEBHOOK_URL=https://example.com/wake /path/to/wake-on-mail.sh <your mail command>
+#
+# Overlapping runs: on systems with flock (Linux), a lock file next to
+# the state file makes a second instance exit quietly while one is
+# already running.
 #
 # State: ${XDG_STATE_HOME:-~/.local/state}/wake-on-mail/last-id
 # (override with STATE_FILE). Keep the state file; deleting it simply
@@ -45,20 +59,47 @@ if [[ $# -eq 0 ]]; then
   echo "usage: wake-on-mail.sh <command that prints the newest message's unique ID>" >&2
   exit 2
 fi
+if ! command -v jq >/dev/null 2>&1; then
+  echo "wake-on-mail: jq is required (it builds the JSON notice)" >&2
+  exit 2
+fi
+
+# Trim leading and trailing whitespace only — never strip characters
+# from inside an ID.
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+STATE_DIR="$(dirname "$STATE_FILE")"
+mkdir -p "$STATE_DIR"
+
+# One watcher at a time, where flock exists: if another instance holds
+# the lock, it is already handling this minute — exit quietly.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$STATE_DIR/.wake-on-mail.lock"
+  if ! flock -n 9; then
+    exit 0
+  fi
+fi
 
 # 1. Ask the mailbox. A failed or empty answer changes nothing: exit
 #    without touching the watermark, so a bad minute never fires a false
-#    wake and never loses track of the real one.
+#    wake and never loses track of the real one. An empty answer is
+#    treated the same way — the watcher cannot tell an empty inbox from
+#    a broken command that prints nothing, so it fails safe, and the
+#    baseline is set on the first run that actually sees a message.
 NEW_ID="$("$@" 2>/dev/null)" || exit 1
-NEW_ID="$(printf '%s' "$NEW_ID" | head -n 1 | tr -d '[:space:]')"
+NEW_ID="$(trim "$(printf '%s' "$NEW_ID" | head -n 1)")"
 [[ -n "$NEW_ID" ]] || exit 1
 
 LAST_ID=""
-[[ -f "$STATE_FILE" ]] && LAST_ID="$(cat "$STATE_FILE")"
+[[ -f "$STATE_FILE" ]] && LAST_ID="$(trim "$(cat "$STATE_FILE")")"
 
 # First run: baseline only.
 if [[ -z "$LAST_ID" ]]; then
-  mkdir -p "$(dirname "$STATE_FILE")"
   printf '%s' "$NEW_ID" > "$STATE_FILE"
   exit 0
 fi
@@ -66,11 +107,16 @@ fi
 # 2. Nothing new: the normal, silent outcome.
 [[ "$NEW_ID" == "$LAST_ID" ]] && exit 0
 
-# 3. New mail: fire the webhook. The watermark advances only after the
-#    webhook accepts the notice, so a failed delivery is retried on the
-#    next run instead of being lost.
-PAYLOAD="$(printf '{"event":"new_mail","newest_id":"%s","previous_id":"%s","detected_at":"%s"}' \
-  "$NEW_ID" "$LAST_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
+# 3. New mail: fire the webhook. jq builds the payload, so the IDs are
+#    escaped as proper JSON strings whatever characters they contain.
+#    The watermark advances only after the webhook accepts the notice,
+#    so a failed delivery is retried on the next run instead of lost.
+PAYLOAD="$(jq -cn \
+  --arg event new_mail \
+  --arg newest_id "$NEW_ID" \
+  --arg previous_id "$LAST_ID" \
+  --arg detected_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  '{event: $event, newest_id: $newest_id, previous_id: $previous_id, detected_at: $detected_at}')"
 curl --fail --silent --show-error --max-time 15 \
   -H 'Content-Type: application/json' \
   -d "$PAYLOAD" "$WEBHOOK_URL" >/dev/null

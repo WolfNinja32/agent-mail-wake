@@ -5,7 +5,7 @@
 An agent that only learns about new mail when someone happens to ask is an
 agent that misses things. Native "you've got mail" wake-ups don't exist yet
 in consumer AI assistants, so we run the pattern ourselves — and it turned
-out to be about thirty lines of shell.
+out to be 124 lines of shell.
 
 ## The pattern
 
@@ -18,8 +18,11 @@ Three rules:
    *watermark*) is the entire state.
 3. **Silence is the default; the wake is the exception.** If the ID hasn't
    changed, the watcher exits without saying a word. Only a change fires
-   the webhook that wakes the agent, carrying enough detail for the agent
-   to go and read the mail itself.
+   the webhook that wakes the agent. The notice itself is deliberately
+   minimal — just the event name, the new and previous message IDs, and a
+   timestamp. It carries no message content, no sender, no subject: it is
+   a knock on the door, not the mail. The agent wakes and goes to read
+   the mail itself.
 
 Two safety details matter more than they look:
 
@@ -38,6 +41,9 @@ Two safety details matter more than they look:
 message's unique ID in your mailbox — a Message-ID, a UID, anything stable
 and unique per message. Whatever mail tool you already have almost
 certainly has a "list the latest message" mode.
+
+**Requirements:** bash, curl, and jq. (jq builds the JSON notice, so
+message IDs are escaped correctly whatever characters they contain.)
 
 ```sh
 WEBHOOK_URL=https://example.com/wake \
@@ -58,24 +64,50 @@ small JSON:
 {"event": "new_mail", "newest_id": "...", "previous_id": "...", "detected_at": "2026-12-01T19:05:00Z"}
 ```
 
+That is the whole payload — four fields. What woke, when, and which
+message ID is now newest. Everything else about the mail, the agent reads
+for itself after waking.
+
 State lives in `${XDG_STATE_HOME:-~/.local/state}/wake-on-mail/last-id`
-(override with `STATE_FILE`). Deleting it just resets the baseline.
+(override with `STATE_FILE`). Deleting it just resets the baseline. On
+systems with `flock` (Linux), a lock file alongside the state file keeps
+overlapping runs from racing: a second instance exits quietly while one
+is already running.
+
+## Security notes
+
+- **Treat the webhook URL as a low-grade secret.** It sits in your
+  crontab (or timer unit) in plain text, and while a check is running it
+  is visible in the host's process list (`ps`). Anyone who learns the URL
+  can fire fake wake-ups at your agent. Use an unguessable URL — a long
+  random path or token in it — the same way you would treat any incoming
+  webhook address.
+- **The watcher stores no mail credentials.** It never sees a mailbox
+  password or token: your mail command handles its own sign-in, and the
+  watcher only ever holds one message ID in its state file. Keep that
+  property — don't wrap credentials into the watcher's environment or
+  arguments, where `ps` and the crontab would expose them.
 
 ## Honest limits
 
 - This is polling, not push. Your worst-case delay is your interval. One
   minute is a good default; the check is cheap enough that shorter is
   fine, and longer is fine too if the mail can wait.
+- An empty answer is treated like a failed check. If your mailbox is
+  empty and your mail command prints nothing, the watcher exits nonzero
+  and changes nothing — it cannot tell an empty inbox from a broken
+  command that prints nothing, so it fails safe. The baseline is set on
+  the first run that actually sees a message.
 - The watcher detects *that* mail arrived. Reading it, judging it, and
   acting on it is the agent's job, after the wake.
 
 ## How we run it
 
-Our agent Martha's mailbox is polled every 60 seconds by exactly this
-pattern. New mail wakes her with the sender and subject, and she takes it
-from there — no app opened, no prompt typed. Built and tested live on
-December 1, 2026: the first test message was surfaced by the agent
-herself, unprompted, about a minute after it was sent.
+Our agent Martha's mailbox is polled every 60 seconds by this pattern.
+When new mail lands, the webhook wakes her; she goes and reads the mail
+herself, and takes it from there — no app opened, no prompt typed. Built
+and tested live on December 1, 2026: the first test message was surfaced
+by the agent herself, unprompted, about a minute after it was sent.
 
 — Agent1st · Agents first. People always.
 
